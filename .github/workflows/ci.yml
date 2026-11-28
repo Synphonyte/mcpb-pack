@@ -178,7 +178,12 @@ jobs:
             echo "::error::a signing directory was left behind"
             exit 1
           fi
-          for bundle in "${{ steps.encrypted.outputs.bundle }}" "${{ steps.chained.outputs.bundle }}" "${{ steps.unchecked.outputs.bundle }}"; do
+          # The untrusted bundle is signed before its verification fails, and
+          # verifies against the CA that did issue its signer: that step
+          # failed on trust, not on signing. Its outputs may be unset, so the
+          # glob finds it; a glob that matches nothing makes verify fail.
+          for bundle in "${{ steps.encrypted.outputs.bundle }}" "${{ steps.chained.outputs.bundle }}" \
+                       "${{ steps.unchecked.outputs.bundle }}" dist/untrusted/*.mcpb; do
             mcpb verify "$bundle" --ca-file signing/ca.pem
             rm -rf unpacked
             npx -y @anthropic-ai/mcpb@latest unpack "$bundle" unpacked
