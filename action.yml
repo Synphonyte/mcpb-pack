@@ -59,7 +59,7 @@ inputs:
     default: ""
   mcpb-version:
     description: >-
-      The mcpb release to run, such as 0.3.0, or `latest`. `git` builds the newest commit of
+      The mcpb release to run, such as 0.5.0, or `latest`. `git` builds the newest commit of
       Synphonyte/mcpb with cargo, for trying what is not released yet.
     default: latest
   signing-cert:
@@ -84,7 +84,8 @@ inputs:
     description: >-
       A certificate authority, as PEM text or the path of a PEM file, that the signed bundle's
       chain has to reach; `mcpb verify --ca-file`. Without it the signature is checked but the
-      chain is not (`--no-trust`), so a private CA does not fail the job.
+      chain is not (`--no-trust`), so a private CA does not fail the job. An empty value, as a
+      missing secret gives, is the same as none: the `trust` output says which one ran.
     default: ""
 
 outputs:
@@ -97,6 +98,12 @@ outputs:
   signed:
     description: "`true` when the action signed the bundle and verified the signature, otherwise `false`."
     value: ${{ steps.sign.outputs.signed || 'false' }}
+  trust:
+    description: >-
+      `trusted` when the signed bundle's chain reached verify-ca, `unchecked` when only the
+      signature was checked or the bundle is unsigned. A chain that does not reach verify-ca
+      fails the step instead.
+    value: ${{ steps.sign.outputs.trust || 'unchecked' }}
 
 runs:
   using: composite
@@ -239,7 +246,11 @@ runs:
 
     - name: Sign the bundle
       id: sign
-      if: inputs.signing-cert != '' || inputs.signing-key != ''
+      # Any signing input runs the step, so that one set without the others
+      # fails loudly instead of leaving the bundle unsigned without a word.
+      if: >-
+        inputs.signing-cert != '' || inputs.signing-key != '' || inputs.signing-chain != '' ||
+        inputs.signing-passphrase != '' || inputs.verify-ca != ''
       shell: bash
       env:
         BUNDLE: ${{ steps.pack.outputs.bundle }}
@@ -252,7 +263,12 @@ runs:
         set -euo pipefail
 
         if [ -z "$SIGNING_CERT" ] || [ -z "$SIGNING_KEY" ]; then
-          echo "::error::signing needs both signing-cert and signing-key"
+          given=()
+          for input in signing-cert signing-key signing-chain signing-passphrase verify-ca; do
+            variable="$(echo "$input" | tr a-z- A-Z_)"
+            [ -n "${!variable}" ] && given+=("$input")
+          done
+          echo "::error::${given[*]} given, but signing needs both signing-cert and signing-key; a secret that is not set is empty"
           exit 1
         fi
 
@@ -263,27 +279,30 @@ runs:
         chmod 700 "$dir"
         trap 'rm -rf "$dir"' EXIT
 
-        # PEM text is written to a file; anything else is the path of one.
+        # PEM text is written to a file; anything else is the path of one. A
+        # secret pasted with indentation is still PEM, so leading whitespace is
+        # dropped from each line: PEM itself has none.
         as_file() {
-          local value="$1" name="$2"
+          local value="$1" input="$2" file="$dir/$2.pem"
           case "$value" in
             *"-----BEGIN"*)
-              (umask 077 && printf '%s\n' "$value" > "$dir/$name")
-              echo "$dir/$name" ;;
+              (umask 077 && printf '%s\n' "$value" | sed 's/^[[:space:]]*//' > "$file")
+              echo "$file" ;;
             *)
+              # The value is not printed: a secret in the wrong form is still a secret.
               if [ ! -f "$value" ]; then
-                echo "::error::$name is neither PEM text nor a file that exists" >&2
+                echo "::error::$input is neither PEM text nor the path of a file that exists" >&2
                 return 1
               fi
               echo "$value" ;;
           esac
         }
 
-        cert="$(as_file "$SIGNING_CERT" cert.pem)"
-        key="$(as_file "$SIGNING_KEY" key.pem)"
+        cert="$(as_file "$SIGNING_CERT" signing-cert)"
+        key="$(as_file "$SIGNING_KEY" signing-key)"
         command=(mcpb sign "$BUNDLE" --cert "$cert" --key "$key")
         if [ -n "$SIGNING_CHAIN" ]; then
-          command+=(--chain "$(as_file "$SIGNING_CHAIN" chain.pem)")
+          command+=(--chain "$(as_file "$SIGNING_CHAIN" signing-chain)")
         fi
 
         # mcpb reads a passphrase from MCPB_PASSPHRASE and never from its
@@ -300,10 +319,14 @@ runs:
         # the signature itself is always checked.
         verify=(mcpb verify "$BUNDLE")
         if [ -n "$VERIFY_CA" ]; then
-          verify+=(--ca-file "$(as_file "$VERIFY_CA" ca.pem)")
+          verify+=(--ca-file "$(as_file "$VERIFY_CA" verify-ca)")
+          trust=trusted
         else
           verify+=(--no-trust)
+          trust=unchecked
+          echo "::notice::no verify-ca, so the signature was checked but not who signed it"
         fi
         "${verify[@]}"
 
         echo "signed=true" >> "$GITHUB_OUTPUT"
+        echo "trust=$trust" >> "$GITHUB_OUTPUT"

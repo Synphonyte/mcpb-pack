@@ -51,6 +51,7 @@ jobs:
           name="${{ steps.mcpb.outputs.name }}"
           test -f "$bundle"
           test "${{ steps.mcpb.outputs.signed }}" = false
+          test "${{ steps.mcpb.outputs.trust }}" = unchecked
           case "$name" in
             test-server-0.1.0-linux-*|test-server-0.1.0-darwin-*|test-server-0.1.0-win32-*) ;;
             *) echo "::error::$name is not named after one platform"; exit 1 ;;
@@ -59,9 +60,10 @@ jobs:
           npx -y @anthropic-ai/mcpb@latest validate unpacked
 
   # Signs as a release workflow would, with mcpb's published test identities,
-  # which sign nothing that matters: once with an encrypted key handed over as
-  # PEM text the way a secret is, once with a chain given as files. The
-  # official CLI then has to read each signed bundle as a zip.
+  # which sign nothing that matters: with an encrypted key handed over as PEM
+  # text the way a secret is, with a chain given as files, with no CA at all,
+  # and against a CA that did not issue the signer, which has to fail the
+  # step. The official CLI then has to read each signed bundle as a zip.
   sign:
     strategy:
       fail-fast: false
@@ -87,7 +89,7 @@ jobs:
           set -euo pipefail
           mkdir -p signing
           fixtures=https://raw.githubusercontent.com/Synphonyte/mcpb/v0.5.0/tests/fixtures/signing
-          for file in leaf.pem encrypted.key chained.pem chained.key intermediate.pem ca.pem; do
+          for file in leaf.pem leaf.key encrypted.key chained.pem chained.key intermediate.pem ca.pem self-signed.pem; do
             curl -fsSL --retry 3 -o "signing/$file" "$fixtures/$file"
           done
           {
@@ -124,12 +126,51 @@ jobs:
           signing-chain: signing/intermediate.pem
           verify-ca: signing/ca.pem
 
+      # What every workflow without a CA gets: the signature, not the chain.
+      - uses: ./
+        id: unchecked
+        with:
+          manifest: test/manifest.json
+          executable: test/target/release/test-server
+          out: dist/unchecked/
+          signing-cert: signing/leaf.pem
+          signing-key: signing/leaf.key
+
+      # A CA that did not issue the signer: verification fails, and so must
+      # the step, since that is all the action enforces.
+      - uses: ./
+        id: untrusted
+        continue-on-error: true
+        with:
+          manifest: test/manifest.json
+          executable: test/target/release/test-server
+          out: dist/untrusted/
+          signing-cert: signing/leaf.pem
+          signing-key: signing/leaf.key
+          verify-ca: signing/self-signed.pem
+
+      # A CA without a certificate and key is a mistake, not a reason to skip.
+      - uses: ./
+        id: incomplete
+        continue-on-error: true
+        with:
+          manifest: test/manifest.json
+          executable: test/target/release/test-server
+          out: dist/incomplete/
+          verify-ca: signing/ca.pem
+
       - name: Check the signed bundles
         shell: bash
         run: |
           set -euo pipefail
           test "${{ steps.encrypted.outputs.signed }}" = true
+          test "${{ steps.encrypted.outputs.trust }}" = trusted
           test "${{ steps.chained.outputs.signed }}" = true
+          test "${{ steps.chained.outputs.trust }}" = trusted
+          test "${{ steps.unchecked.outputs.signed }}" = true
+          test "${{ steps.unchecked.outputs.trust }}" = unchecked
+          test "${{ steps.untrusted.outcome }}" = failure
+          test "${{ steps.incomplete.outcome }}" = failure
           # A key that came in as text is written to a private directory,
           # which has to be gone once the action is done.
           temp="$(cd "$RUNNER_TEMP" && pwd)"
@@ -137,7 +178,7 @@ jobs:
             echo "::error::a signing directory was left behind"
             exit 1
           fi
-          for bundle in "${{ steps.encrypted.outputs.bundle }}" "${{ steps.chained.outputs.bundle }}"; do
+          for bundle in "${{ steps.encrypted.outputs.bundle }}" "${{ steps.chained.outputs.bundle }}" "${{ steps.unchecked.outputs.bundle }}"; do
             mcpb verify "$bundle" --ca-file signing/ca.pem
             rm -rf unpacked
             npx -y @anthropic-ai/mcpb@latest unpack "$bundle" unpacked

@@ -49,6 +49,8 @@ Rust server built for six targets, then one GitHub release with every bundle.
 | `signing-passphrase` | | the passphrase of an encrypted `signing-key` |
 | `verify-ca` | | a CA the signed bundle's chain has to reach; without it only the signature is checked |
 
+Setting any of the signing inputs without both `signing-cert` and `signing-key` fails the step.
+
 ## Outputs
 
 | Output | |
@@ -56,6 +58,7 @@ Rust server built for six targets, then one GitHub release with every bundle.
 | `bundle` | the bundle's path |
 | `name` | its file name, which suits an artifact name |
 | `signed` | `true` when the action signed the bundle and verified the signature |
+| `trust` | `trusted` when the chain reached `verify-ca`, otherwise `unchecked` |
 
 The action downloads the `mcpb` binary of that release, and builds it with cargo where the release
 has none for the runner.
@@ -68,19 +71,29 @@ text:
 
 ```yaml
       - uses: Synphonyte/mcpb-pack@v0
+        id: mcpb
         with:
           executable: target/release/my-server
           signing-cert: ${{ secrets.MCPB_SIGNING_CERT }}
           signing-key: ${{ secrets.MCPB_SIGNING_KEY }}
           signing-passphrase: ${{ secrets.MCPB_SIGNING_PASSPHRASE }}
+          verify-ca: ${{ secrets.MCPB_SIGNING_CA }}
+      # A secret that is not set is empty, as it is on a pull request from a
+      # fork: a release that must be signed, and by whom, says so.
+      - run: |
+          test "${{ steps.mcpb.outputs.signed }}" = true
+          test "${{ steps.mcpb.outputs.trust }}" = trusted
 ```
 
 The certificate needs the `codeSigning` extended key usage and an RSA key of at least 2048 bits.
-The key is written to a private temporary directory that is removed when the step ends, and the
+PEM text is written to a temporary directory that is removed when the step ends (owner-only on
+Linux and macOS; on a self-hosted runner, a cancelled job can leave it behind), and the
 passphrase reaches `mcpb sign` through `MCPB_PASSPHRASE`, never its arguments. Signing needs
 `mcpb` 0.5.0 or newer, which `latest` is. Without `verify-ca` the action checks the signature with
-`mcpb verify --no-trust`, so a certificate from a private CA does not fail the job; with it, the
-chain has to reach that CA.
+`mcpb verify --no-trust`, so a certificate from a private CA does not fail the job, and says
+`trust: unchecked`; with it, the chain has to reach that CA, or the step fails. An empty
+`verify-ca`, as a missing secret gives, is the same as none, which is what the `trust` output is
+for. Leading indentation in a PEM secret is ignored.
 
 ## Releasing
 
