@@ -26,9 +26,9 @@ jobs:
             windows-latest,
             windows-11-arm,
           ]
-        # The newest commit of mcpb, which the next release is cut from. Add
-        # `latest` once a release (0.3.0) has the binaries and `--platform`.
-        mcpb: [git]
+        # The newest release's binaries, and the newest commit of mcpb, which
+        # the next release is cut from.
+        mcpb: [latest, git]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -50,9 +50,96 @@ jobs:
           bundle="${{ steps.mcpb.outputs.bundle }}"
           name="${{ steps.mcpb.outputs.name }}"
           test -f "$bundle"
+          test "${{ steps.mcpb.outputs.signed }}" = false
           case "$name" in
             test-server-0.1.0-linux-*|test-server-0.1.0-darwin-*|test-server-0.1.0-win32-*) ;;
             *) echo "::error::$name is not named after one platform"; exit 1 ;;
           esac
           npx -y @anthropic-ai/mcpb@latest unpack "$bundle" unpacked
           npx -y @anthropic-ai/mcpb@latest validate unpacked
+
+  # Signs as a release workflow would, with mcpb's published test identities,
+  # which sign nothing that matters: once with an encrypted key handed over as
+  # PEM text the way a secret is, once with a chain given as files. The
+  # official CLI then has to read each signed bundle as a zip.
+  sign:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          [
+            ubuntu-latest,
+            ubuntu-24.04-arm,
+            macos-latest,
+            windows-latest,
+            windows-11-arm,
+          ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+        working-directory: test
+
+      - name: Fetch mcpb's test identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p signing
+          fixtures=https://raw.githubusercontent.com/Synphonyte/mcpb/v0.5.0/tests/fixtures/signing
+          for file in leaf.pem encrypted.key chained.pem chained.key intermediate.pem ca.pem; do
+            curl -fsSL --retry 3 -o "signing/$file" "$fixtures/$file"
+          done
+          {
+            echo "TEST_SIGNING_KEY<<PEM"
+            cat signing/encrypted.key
+            echo "PEM"
+            echo "TEST_CHAINED_CERT<<PEM"
+            cat signing/chained.pem
+            echo "PEM"
+            echo "TEST_VERIFY_CA<<PEM"
+            cat signing/ca.pem
+            echo "PEM"
+          } >> "$GITHUB_ENV"
+
+      - uses: ./
+        id: encrypted
+        with:
+          manifest: test/manifest.json
+          executable: test/target/release/test-server
+          out: dist/encrypted/
+          signing-cert: signing/leaf.pem
+          signing-key: ${{ env.TEST_SIGNING_KEY }}
+          signing-passphrase: mcpb-test
+          verify-ca: ${{ env.TEST_VERIFY_CA }}
+
+      - uses: ./
+        id: chained
+        with:
+          manifest: test/manifest.json
+          executable: test/target/release/test-server
+          out: dist/chained/
+          signing-cert: ${{ env.TEST_CHAINED_CERT }}
+          signing-key: signing/chained.key
+          signing-chain: signing/intermediate.pem
+          verify-ca: signing/ca.pem
+
+      - name: Check the signed bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.encrypted.outputs.signed }}" = true
+          test "${{ steps.chained.outputs.signed }}" = true
+          # A key that came in as text is written to a private directory,
+          # which has to be gone once the action is done.
+          temp="$(cd "$RUNNER_TEMP" && pwd)"
+          if compgen -G "$temp/mcpb-signing.*" > /dev/null; then
+            echo "::error::a signing directory was left behind"
+            exit 1
+          fi
+          for bundle in "${{ steps.encrypted.outputs.bundle }}" "${{ steps.chained.outputs.bundle }}"; do
+            mcpb verify "$bundle" --ca-file signing/ca.pem
+            rm -rf unpacked
+            npx -y @anthropic-ai/mcpb@latest unpack "$bundle" unpacked
+            npx -y @anthropic-ai/mcpb@latest validate unpacked
+          done
