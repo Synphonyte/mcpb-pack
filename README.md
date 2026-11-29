@@ -42,7 +42,14 @@ Rust server built for six targets, then one GitHub release with every bundle.
 | `arch` | the runner's CPU | `x64`, `arm64` …; set it when cross-compiling, as for `x86_64-apple-darwin` on an arm64 Mac |
 | `out` | the bundle's name | a file, or a directory ending in `/`; the bundle is named `<name>-<version>-<platform>-<arch>.mcpb` |
 | `args` | | more `mcpb pack` arguments, such as `--tree assets --data data` |
-| `mcpb-version` | `latest` | a release of `mcpb` such as `0.3.0`, or `git` for its newest commit |
+| `mcpb-version` | `latest` | a release of `mcpb` such as `0.5.0`, or `git` for its newest commit |
+| `signing-cert` | | the signer's code-signing certificate, as PEM text or a file path; with `signing-key`, signs the bundle |
+| `signing-key` | | its RSA private key (PKCS#8, encrypted PKCS#8 or PKCS#1), as PEM text or a file path |
+| `signing-chain` | | intermediate certificates to carry in the signature, as PEM text or a file path |
+| `signing-passphrase` | | the passphrase of an encrypted `signing-key` |
+| `verify-ca` | | a CA the signed bundle's chain has to reach; without it only the signature is checked |
+
+Setting any of the signing inputs without both `signing-cert` and `signing-key` fails the step.
 
 ## Outputs
 
@@ -50,9 +57,43 @@ Rust server built for six targets, then one GitHub release with every bundle.
 | --- | --- |
 | `bundle` | the bundle's path |
 | `name` | its file name, which suits an artifact name |
+| `signed` | `true` when the action signed the bundle and verified the signature |
+| `trust` | `trusted` when the chain reached `verify-ca`, otherwise `unchecked` |
 
 The action downloads the `mcpb` binary of that release, and builds it with cargo where the release
 has none for the runner.
+
+## Signing
+
+Give the action a code-signing certificate and its key, and it signs the bundle after packing it
+and checks the signature before the job goes on. Store them as secrets, which the action takes as PEM
+text:
+
+```yaml
+      - uses: Synphonyte/mcpb-pack@v0
+        id: mcpb
+        with:
+          executable: target/release/my-server
+          signing-cert: ${{ secrets.MCPB_SIGNING_CERT }}
+          signing-key: ${{ secrets.MCPB_SIGNING_KEY }}
+          signing-passphrase: ${{ secrets.MCPB_SIGNING_PASSPHRASE }}
+          verify-ca: ${{ secrets.MCPB_SIGNING_CA }}
+      # A secret that is not set is empty, as it is on a pull request from a
+      # fork: a release that must be signed, and by whom, says so.
+      - run: |
+          test "${{ steps.mcpb.outputs.signed }}" = true
+          test "${{ steps.mcpb.outputs.trust }}" = trusted
+```
+
+The certificate needs the `codeSigning` extended key usage and an RSA key of at least 2048 bits.
+PEM text is written to a temporary directory that is removed when the step ends (owner-only on
+Linux and macOS; on a self-hosted runner, a cancelled job can leave it behind), and the
+passphrase reaches `mcpb sign` through `MCPB_PASSPHRASE`, never its arguments. Signing needs
+`mcpb` 0.5.0 or newer, which `latest` is. Without `verify-ca` the action checks the signature with
+`mcpb verify --no-trust`, so a certificate from a private CA does not fail the job, and says
+`trust: unchecked`; with it, the chain has to reach that CA, or the step fails. An empty
+`verify-ca`, as a missing secret gives, is the same as none, which is what the `trust` output is
+for. Leading indentation in a PEM secret is ignored.
 
 ## Releasing
 

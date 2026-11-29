@@ -18,6 +18,16 @@ branding:
 #         name: ${{ steps.mcpb.outputs.name }}
 #         path: ${{ steps.mcpb.outputs.bundle }}
 #
+# To sign the bundle, hand the action a code-signing certificate and its key,
+# from secrets:
+#
+#     - uses: Synphonyte/mcpb-pack@v0
+#       with:
+#         executable: target/release/my-server
+#         signing-cert: ${{ secrets.MCPB_SIGNING_CERT }}
+#         signing-key: ${{ secrets.MCPB_SIGNING_KEY }}
+#         signing-passphrase: ${{ secrets.MCPB_SIGNING_PASSPHRASE }}
+#
 # The `mcpb` command is downloaded from the Synphonyte/mcpb releases, or built
 # with cargo when a release has no binary for the runner.
 
@@ -49,9 +59,34 @@ inputs:
     default: ""
   mcpb-version:
     description: >-
-      The mcpb release to run, such as 0.3.0, or `latest`. `git` builds the newest commit of
+      The mcpb release to run, such as 0.5.0, or `latest`. `git` builds the newest commit of
       Synphonyte/mcpb with cargo, for trying what is not released yet.
     default: latest
+  signing-cert:
+    description: >-
+      The signer's code-signing certificate, as PEM text (such as a secret) or the path of a PEM
+      or DER file. Signing needs it and signing-key; leave both empty to leave the bundle unsigned.
+      Needs mcpb 0.5.0 or newer.
+    default: ""
+  signing-key:
+    description: >-
+      The certificate's RSA private key (PKCS#8, encrypted PKCS#8 or PKCS#1), as PEM text or the
+      path of a PEM or DER file. Pass it from a secret.
+    default: ""
+  signing-chain:
+    description: >-
+      Intermediate certificates to carry in the signature, as PEM text or the path of a PEM file.
+    default: ""
+  signing-passphrase:
+    description: The passphrase of an encrypted signing-key. Pass it from a secret.
+    default: ""
+  verify-ca:
+    description: >-
+      A certificate authority, as PEM text or the path of a PEM file, that the signed bundle's
+      chain has to reach; `mcpb verify --ca-file`. Without it the signature is checked but the
+      chain is not (`--no-trust`), so a private CA does not fail the job. An empty value, as a
+      missing secret gives, is the same as none: the `trust` output says which one ran.
+    default: ""
 
 outputs:
   bundle:
@@ -60,6 +95,15 @@ outputs:
   name:
     description: The bundle's file name, which suits an artifact name.
     value: ${{ steps.pack.outputs.name }}
+  signed:
+    description: "`true` when the action signed the bundle and verified the signature, otherwise `false`."
+    value: ${{ steps.sign.outputs.signed || 'false' }}
+  trust:
+    description: >-
+      `trusted` when the signed bundle's chain reached verify-ca, `unchecked` when only the
+      signature was checked or the bundle is unsigned. A chain that does not reach verify-ca
+      fails the step instead.
+    value: ${{ steps.sign.outputs.trust || 'unchecked' }}
 
 runs:
   using: composite
@@ -199,3 +243,90 @@ runs:
 
         echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
         echo "name=$(basename "$bundle")" >> "$GITHUB_OUTPUT"
+
+    - name: Sign the bundle
+      id: sign
+      # Any signing input runs the step, so that one set without the others
+      # fails loudly instead of leaving the bundle unsigned without a word.
+      if: >-
+        inputs.signing-cert != '' || inputs.signing-key != '' || inputs.signing-chain != '' ||
+        inputs.signing-passphrase != '' || inputs.verify-ca != ''
+      shell: bash
+      env:
+        BUNDLE: ${{ steps.pack.outputs.bundle }}
+        SIGNING_CERT: ${{ inputs.signing-cert }}
+        SIGNING_KEY: ${{ inputs.signing-key }}
+        SIGNING_CHAIN: ${{ inputs.signing-chain }}
+        SIGNING_PASSPHRASE: ${{ inputs.signing-passphrase }}
+        VERIFY_CA: ${{ inputs.verify-ca }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "$SIGNING_CERT" ] || [ -z "$SIGNING_KEY" ]; then
+          given=()
+          for input in signing-cert signing-key signing-chain signing-passphrase verify-ca; do
+            variable="$(echo "$input" | tr a-z- A-Z_)"
+            [ -n "${!variable}" ] && given+=("$input")
+          done
+          echo "::error::${given[*]} given, but signing needs both signing-cert and signing-key; a secret that is not set is empty"
+          exit 1
+        fi
+
+        # The key never touches the workspace: PEM text goes to a private
+        # directory that is removed however this step ends.
+        temp="$(cd "$RUNNER_TEMP" && pwd)"
+        dir="$(mktemp -d "$temp/mcpb-signing.XXXXXX")"
+        chmod 700 "$dir"
+        trap 'rm -rf "$dir"' EXIT
+
+        # PEM text is written to a file; anything else is the path of one. A
+        # secret pasted with indentation is still PEM, so leading whitespace is
+        # dropped from each line: PEM itself has none.
+        as_file() {
+          local value="$1" input="$2" file="$dir/$2.pem"
+          case "$value" in
+            *"-----BEGIN"*)
+              (umask 077 && printf '%s\n' "$value" | sed 's/^[[:space:]]*//' > "$file")
+              echo "$file" ;;
+            *)
+              # The value is not printed: a secret in the wrong form is still a secret.
+              if [ ! -f "$value" ]; then
+                echo "::error::$input is neither PEM text nor the path of a file that exists" >&2
+                return 1
+              fi
+              echo "$value" ;;
+          esac
+        }
+
+        cert="$(as_file "$SIGNING_CERT" signing-cert)"
+        key="$(as_file "$SIGNING_KEY" signing-key)"
+        command=(mcpb sign "$BUNDLE" --cert "$cert" --key "$key")
+        if [ -n "$SIGNING_CHAIN" ]; then
+          command+=(--chain "$(as_file "$SIGNING_CHAIN" signing-chain)")
+        fi
+
+        # mcpb reads a passphrase from MCPB_PASSPHRASE and never from its
+        # arguments; an empty one is left unset, so an unencrypted key needs none.
+        if [ -n "$SIGNING_PASSPHRASE" ]; then
+          export MCPB_PASSPHRASE="$SIGNING_PASSPHRASE"
+        fi
+        # No terminal answers a prompt in a job: an encrypted key without a
+        # passphrase fails rather than waits.
+        "${command[@]}" < /dev/null
+        unset MCPB_PASSPHRASE
+
+        # The chain is only judged against an authority the workflow names;
+        # the signature itself is always checked.
+        verify=(mcpb verify "$BUNDLE")
+        if [ -n "$VERIFY_CA" ]; then
+          verify+=(--ca-file "$(as_file "$VERIFY_CA" verify-ca)")
+          trust=trusted
+        else
+          verify+=(--no-trust)
+          trust=unchecked
+          echo "::notice::no verify-ca, so the signature was checked but not who signed it"
+        fi
+        "${verify[@]}"
+
+        echo "signed=true" >> "$GITHUB_OUTPUT"
+        echo "trust=$trust" >> "$GITHUB_OUTPUT"
